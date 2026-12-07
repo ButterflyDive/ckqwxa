@@ -1,0 +1,1530 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../app/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum AccountType {
+  CHECKING
+  SAVINGS
+  INVESTMENT
+  REAL_ESTATE
+  MEAL_VOUCHER
+  CRYPTO
+  AUTOMOBILE
+  LOAN
+  // Company savings plans (PEE, PERCO, PERECO): invested, not cash, and
+  // locked for years - neither "current" nor "guaranteed" (v2.24).
+  EMPLOYEE_SAVINGS
+}
+
+enum HoldingCurrency {
+  EUR
+  USD
+  GBP
+  CHF
+}
+
+enum TaxTreatment {
+  EXEMPT // never taxed on gains (foreign ISA/Roth IRA equivalents)
+  DEFERRED // taxed only on withdrawal (PER/401k) - not taxed for latent/net-worth purposes today
+  TAXABLE // taxed now, at this account's own taxRatePct
+}
+
+// ── v2.0 multi-user ─────────────────────────────────────────────────────────
+// See CLAUDE.md's "Multi-user architecture" for the full design. Key
+// invariants:
+// - A fixed-id owner row (OWNER_USER_ID = "user-owner",
+//   lib/auth-context.ts) is created by the v2 migration itself and every
+//   pre-existing row is backfilled to it. Mono mode (AUTH_ENABLED unset)
+//   resolves the viewer to this row without any login - one uniform code
+//   path, no nullable-owner states, and switching an existing instance to
+//   multi-user later attaches its history to the admin automatically by
+//   construction (the bootstrap screen just sets credentials ON this row).
+// - Every userId column below carries @default("user-owner") during the
+//   foundation phase. For Account and SyncLog the default is PERMANENT and
+//   load-bearing: sync/db.py INSERTs those two tables via raw SQL with
+//   explicit column lists that don't know about userId - the DB-level
+//   default is what keeps the Python sidecar working with zero code
+//   changes, and env-synced (LCL/TR) data belonging to the owner is
+//   exactly the intended semantics. For every other table the default is
+//   scaffolding to be dropped once all app-side creates pass an explicit
+//   userId (isolation phase).
+
+enum UserRole {
+  ADMIN // full instance control: user management, invitations, backup/restore
+  MEMBER // a regular user - full control over their own portfolio only
+}
+
+model User {
+  id               String   @id @default(cuid()) // owner row uses the fixed id "user-owner"
+  // Null until the bootstrap/invitation flow completes - the migration
+  // creates the owner with no credentials at all (mono mode never needs
+  // them). Unique once set; Postgres allows multiple NULLs so this doesn't
+  // constrain un-bootstrapped rows.
+  username         String?  @unique
+  displayName      String?
+  // bcrypt. Null = this user can't log in with a DB password yet. For the
+  // owner specifically, the env AUTH_PASSWORD/AUTH_PASSWORD_HASH fallback
+  // in lib/auth.ts applies ONLY while this is null - once set, the DB hash
+  // wins absolutely and env credentials are ignored (see authorize()).
+  passwordHash     String?
+  role             UserRole @default(MEMBER)
+  // Per-user TOTP - moved from the UserSettings singleton (fields there are
+  // now vestigial, see UserSettings). Same plaintext-secret/bcrypt-backup-
+  // codes trust model documented on the original fields.
+  totpSecret       String?
+  totpEnabled      Boolean  @default(false)
+  totpBackupCodes  String[] @default([])
+  // The 30-second step of the last TOTP code accepted: a code is good once
+  // (RFC 6238 §5.2), so one seen over a shoulder cannot open a second session.
+  totpLastStep     Int?
+
+  /// Every session issued before this instant is refused, without deleting
+  /// the account. The only previous way to end somebody's session was to
+  /// delete them, which cascades their whole portfolio - so a stolen phone
+  /// meant choosing between a live session and destroying real data.
+  /// getViewer compares it against the JWT's own issue time on every request,
+  /// reusing the query it already makes rather than adding one.
+  sessionsRevokedAt DateTime?
+  // Per-user app-lock (WebAuthn) - moved from the UserSettings singleton
+  // (vestigial there too). The WebAuthn userHandle becomes this row's id,
+  // replacing the old hardcoded single-instance constant.
+  appLockEnabled   Boolean  @default(false)
+  appLockChallenge String?
+  createdAt        DateTime @default(now())
+
+  institutions       Institution[]
+  accounts           Account[]
+  taxYearSettlements TaxYearSettlement[]
+  categories         Category[]
+  goals              Goal[]
+  alertRules         AlertRule[]
+  shareLinks         ShareLink[]
+  apiKeys            ApiKey[]
+  pushSubscriptions  PushSubscription[]
+  appLockCredentials AppLockCredential[]
+  syncLogs           SyncLog[]
+  syncFailureStates  SyncFailureState[]
+  settings           UserSettings?
+  coOwnedAccounts    AccountCoOwner[]
+  invitationsCreated Invitation[]
+  grantsGiven        PortfolioGrant[]    @relation("grantor")
+  grantsReceived     PortfolioGrant[]    @relation("grantee")
+  managedCompanies   Company[]
+  companyAssociates  CompanyAssociate[]
+}
+
+// Single-use, admin-generated invitation (see CLAUDE.md - the admin never
+// chooses anyone's password; the invitee sets their own on arrival, on the
+// same screen component as the first-boot bootstrap flow). Grants zero
+// access until used; expired/used tokens are rejected server-side.
+model Invitation {
+  id              String    @id @default(cuid())
+  token           String    @unique
+  /// SHA-256 of the token, which is how it is looked up now that `token`
+  /// itself is encrypted: AES-GCM uses a random IV, so the same token
+  /// encrypts differently every time and cannot be matched on. A plain
+  /// digest is enough here and would not be for a password - these are 256
+  /// random bits, so there is no dictionary to run against them.
+  /// Nullable only so the backfill can run on an existing instance; every
+  /// row written after v2.10.6 has one.
+  tokenHash       String?   @unique
+  createdBy       User      @relation(fields: [createdByUserId], references: [id], onDelete: Cascade)
+  createdByUserId String
+  expiresAt       DateTime
+  usedAt          DateTime?
+  createdAt       DateTime  @default(now())
+}
+
+// Instance-level (not per-user) settings. VAPID keys identify the SERVER to
+// push services, not a person - they moved here from the UserSettings
+// singleton (vestigial there), where they only ever made sense while the
+// whole app was single-user. Regenerating them would invalidate every
+// registered PushSubscription across all users, same warning as before.
+model InstanceSettings {
+  id              String  @id @default("singleton")
+  vapidPublicKey  String?
+  vapidPrivateKey String?
+
+  /// When true, a user who has not set up TOTP is shown the setup screen and
+  /// nothing else. Instance-level rather than per-user for the obvious
+  /// reason: a policy each person opts into individually is not a policy.
+  /// Default false so no existing instance locks its own users out on upgrade.
+  requireTwoFactor Boolean @default(false)
+
+  /// The instance's mail server, set by an admin, that any user may send their
+  /// alert email through (UserSettings.useInstanceMail) without ever seeing or
+  /// choosing the host. Usually the optional `mail` service (`mail`, port 25,
+  /// no credentials). Unset (no host) means there is none to offer.
+  /// smtpPassword is an `enc:v1:` value, like UserSettings.smtpPassword.
+  smtpHost     String?
+  smtpPort     Int?
+  smtpUser     String?
+  smtpPassword String?
+  smtpFrom     String?
+}
+
+/// Security-relevant actions, so an instance operator can SEE what happened
+/// rather than only prevent it. Nothing else in this app records who did
+/// what, which means a compromise leaves no trace to find.
+///
+/// `actorId` is deliberately a plain string and NOT a foreign key: deleting a
+/// user must not erase the record of what they did, which is exactly when the
+/// log matters most. `actorLabel` keeps the username as it read at the time,
+/// for the same reason.
+model AuditLog {
+  id         String   @id @default(cuid())
+  createdAt  DateTime @default(now())
+  /// Dotted and stable, e.g. "login.failed", "backup.downloaded" - grepped
+  /// and filtered on, so it must not become a translated sentence.
+  action     String
+  actorId    String?
+  actorLabel String?
+  targetType String?
+  targetId   String?
+  ip         String?
+  detail     String?
+
+  @@index([createdAt])
+  @@index([action])
+}
+
+/// Attempt counters that survive a restart.
+///
+/// The in-memory limiter this replaces reset every time the container
+/// restarted, so anything that could crash-loop the app also cleared the
+/// brake on guessing a password.
+model RateLimit {
+  key     String   @id
+  count   Int      @default(0)
+  resetAt DateTime
+
+  @@index([resetAt])
+}
+
+// Account-level co-ownership (joint Livret A, an account managed for a
+// child...) - the co-owned account appears in each co-owner's portfolio
+// pointing at the same underlying rows, no duplication. The account's own
+// Account.userId stays its primary owner; rows here add further users with
+// full write access. `role` is forward-compat (only OWNER exists today).
+model AccountCoOwner {
+  account   Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  accountId String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  role      String   @default("OWNER")
+  createdAt DateTime @default(now())
+  // Null while the invitation is pending: the account is in nobody's
+  // portfolio but its owner's until the invited user accepts it (v2.23).
+  acceptedAt DateTime?
+
+  @@id([accountId, userId])
+}
+
+// Whole-portfolio read-only grant ("invités lecture seule") - the grantee
+// can VIEW everything in the grantor's portfolio (own + co-owned accounts)
+// but never write, and never derive artifacts from it (share links, API
+// keys and alerts are always scoped to a user's own portfolio, see
+// lib/auth-context.ts's baseAccountIds vs viewAccountIds split). `role` is
+// forward-compat (only READ exists today).
+model PortfolioGrant {
+  grantor       User     @relation("grantor", fields: [grantorUserId], references: [id], onDelete: Cascade)
+  grantorUserId String
+  grantee       User     @relation("grantee", fields: [granteeUserId], references: [id], onDelete: Cascade)
+  granteeUserId String
+  role          String   @default("READ")
+  createdAt     DateTime @default(now())
+  // Null while pending, same rule as AccountCoOwner.acceptedAt.
+  acceptedAt    DateTime?
+
+  @@id([grantorUserId, granteeUserId])
+}
+
+model Institution {
+  id                      String    @id @default(cuid())
+  // Unique per user, not globally - two users can each have their own "LCL".
+  name                    String
+  logoUrl                 String?
+  accounts                Account[]
+  createdAt               DateTime  @default(now())
+  gocardlessInstitutionId String? // e.g. LCL_CRLYFRPP
+  gocardlessRequisitionId String? // set after OAuth completion
+  woobModule              String? // Woob backend module name, e.g. "bnporc", "caissedepargne"
+  woobLogin               String?
+  woobPassword            String?
+  // Whatever else the module's CONFIG declares (issue #135): the Crédit
+  // Agricole region, a date of birth, an API key. A JSON object of field id
+  // to string, encrypted as a whole like woobPassword - it can hold secrets,
+  // and which ones depends on the module. Validated against the module's own
+  // field list on write (lib/services/woob-modules.ts).
+  woobConfig              String?
+  // Per-user Trade Republic (v2.1). Same type-conditional-nullable-fields
+  // convention as the woob* trio above and as Account's own LOAN-only
+  // columns: an institution carries either a Woob config, a Trade Republic
+  // one, or neither, never both - enforced in lib/actions, not by the schema,
+  // exactly like the Woob fields already are.
+  //
+  // trPin is stored in plaintext, the same trust model as woobPassword,
+  // UserSettings.smtpPassword and User.totpSecret: this database is not
+  // hardened against a compromised host, so encrypting one field of several
+  // buys little. See SECURITY.md's "Multi-user boundaries".
+  //
+  // These do NOT replace the LCL_LOGIN/TR_PHONE environment variables, which
+  // stay the instance owner's and keep working untouched - the same way
+  // configuring Woob on an institution never disabled the env path.
+  trPhone                 String?
+  trPin                   String?
+  userId                  String    @default("user-owner")
+  user                    User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ignoredSyncAccounts     IgnoredSyncAccount[]
+  // The company this bank connection belongs to (dev-docs/companies.md).
+  // Every account under it carries the same companyId - sync/db.py keeps
+  // them aligned - and userId is then the company's manager.
+  companyId               String?
+  company                 Company?  @relation(fields: [companyId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, name])
+  @@index([userId])
+}
+
+model Account {
+  id                    String                 @id @default(cuid())
+  name                  String
+  type                  AccountType
+  // ISO 4217 code the bank or the user keeps this account in. Every *Cents
+  // figure stays EUR; the native amount sits beside it on each
+  // HistoricalBalance/Transaction row - see dev-docs/currencies.md.
+  currency              String                 @default("EUR")
+  institutionId         String? // nullable - cars and loans may have no associated bank
+  // onDelete: Cascade - deleteInstitution's own confirmation dialog
+  // (messages/*.json's deleteInstitution.description) explicitly promises
+  // "the institution and all its associated accounts will be permanently
+  // deleted". Without this, Prisma's implicit default for an optional
+  // relation is SetNull, not Cascade - deleting an Institution silently
+  // orphaned its Accounts (institutionId -> null) instead of deleting them,
+  // leaving their HistoricalBalance/Transaction/Holding history intact but
+  // invisible from Settings (no Institution row left to list them under)
+  // while still counted in net worth, /accounts, and every other page -
+  // found in production when a "fresh install" test still showed a
+  // supposedly-deleted LCL account's balance on the dashboard. Every other
+  // FK in this schema pointing at Account already writes onDelete: Cascade
+  // explicitly; this was the one left on Prisma's silent default instead.
+  institution           Institution?           @relation(fields: [institutionId], references: [id], onDelete: Cascade)
+  manualValueCents      BigInt?
+  // When manualValueCents was last typed in, and the yearly loss of value to
+  // apply from then on (0-1, AUTOMOBILE only, null = none): a car is worth
+  // less every year without anyone editing it (lib/domain/depreciation.ts, v2.24).
+  manualValueDate       DateTime?
+  annualDepreciationPct Float?
+  liabilityCents        BigInt?
+  purchasePriceCents    BigInt? // AUTOMOBILE: original purchase price
+  // REAL_ESTATE of a company under corporate tax (IS): its net book value
+  // (valeur nette comptable - cost less depreciation, from the balance sheet),
+  // the base its latent gain is taxed from (dev-docs/companies.md, step 4).
+  bookValueCents        BigInt?
+  insuranceMonthlyCents BigInt? // AUTOMOBILE + LOAN: monthly insurance premium
+  investmentSubtype     String? // "PEA" | "CTO" - only for INVESTMENT type
+  investmentStartDate   DateTime? // Investment start date (manual entry)
+  taxTreatment          TaxTreatment           @default(TAXABLE) // INVESTMENT/CRYPTO only - see TaxTreatment
+  taxRatePct            Float? // 0-1 ratio, meaningful only when taxTreatment = TAXABLE
+  // Some brokers (reported for Trade Republic) withhold BOTH the foreign
+  // treaty rate AND the French social levies before a dividend ever reaches
+  // the account, unlike a plain custodian that only withholds the treaty
+  // rate and leaves French tax for the annual return. dividendEffectiveTaxRate
+  // (lib/domain/analytics.ts) assumes the latter by default - applying it on
+  // top of an already-fully-net broker double-counts the deduction. This
+  // flag skips that deduction for the dividend-calendar estimate on this
+  // account specifically; per-account rather than a global setting, since not
+  // every broker behaves the same way.
+  dividendsAlreadyNet   Boolean                @default(false)
+  // A PEA its owner means to keep past its fifth anniversary (v2.25.1): the
+  // rate the tax profile suggests for it is then the social levies alone,
+  // whatever its age (lib/domain/tax-profile.ts peaRate). Only read on a PEA.
+  peaKeptPastFiveYears  Boolean                @default(false)
+  // Annual interest rate on a SAVINGS/CHECKING account, 0-1 ratio, null =
+  // unknown. Replaces the name-substring matching in lib/domain/analytics.ts
+  // that guessed a French regulated rate from strings like "livret a"/"ldds"
+  // on every render - which produced zero passive income for every account
+  // outside France, silently. The country preset still SUGGESTS a value at
+  // creation (see lib/domain/tax-locale.ts), but the stored number is what is
+  // computed from, so a user anywhere can see it and correct it.
+  interestRatePct       Float?
+  // What the rate USED to be, and until when - see AccountInterestRate.
+  // interestRatePct above stays "the rate today", so every reader of it is
+  // unchanged; this is only consulted when estimating a past fortnight.
+  interestRateHistory   AccountInterestRate[]
+  loanAmountCents       BigInt? // LOAN: initial borrowed amount
+  loanTaeg              Float? // LOAN: annual interest rate in % (e.g. 5.47)
+  loanDurationMonths    Int? // LOAN: total duration in months
+  loanDeferralMonths    Int? // LOAN: deferral period in months (0 = none)
+  loanStartDate         DateTime? // LOAN: repayment start date
+  // LOAN accounts a bank reports (v2.19.1): what the schedule above cannot
+  // know - the next instalment and the contractual end. For such a loan the
+  // bank's remaining capital (liabilityCents, refreshed every sync) is the
+  // figure, never a re-amortised estimate (lib/domain/loan.ts).
+  loanNextPaymentCents  BigInt?
+  loanNextPaymentDate   DateTime?
+  loanEndDate           DateTime?
+  // LOAN: the money borrowed still sits on the user's own accounts (a student
+  // loan parked on a Livret A), as opposed to spent (a house, a car). Only
+  // these loans are taken out of savings for the "own funds" runway
+  // (lib/domain/analytics.ts) - only the user can know which is which.
+  loanFundsOnAccounts   Boolean                @default(false)
+  // LOAN: dedup flag for the "nearly paid off" alert - one-way, a loan only
+  // crosses the threshold once. See lib/domain/alerts.ts.
+  loanPaidOffAlertSent  Boolean                @default(false)
+  // The user picked this account's type (v2.22): the sync no longer retypes
+  // it, either way - see sync/db.py's promote_account_to_*.
+  typeSetByUser         Boolean                @default(false)
+  // When the bank last reported the lines inside this account, and when it
+  // first stopped. A statement that comes back empty is genuinely ambiguous -
+  // a silent read failure, or an account that really was emptied - and the
+  // sync used to resolve it by keeping the old lines with nothing said, so a
+  // position sold years ago could keep inflating net worth and no later sync
+  // could ever remove it.
+  //
+  // Keeping them is still the right call: deleting on an empty read would
+  // destroy a real portfolio on one bad scrape. What was missing is saying so.
+  // A non-empty statement sets holdingsReportedAt and clears
+  // holdingsStaleSince; an empty one on an account that has holdings sets
+  // holdingsStaleSince once and leaves it there, so the screen can say the
+  // figures are unconfirmed and since when.
+  holdingsReportedAt    DateTime?
+  holdingsStaleSince    DateTime?
+  holdings              Holding[]
+  history               HistoricalBalance[]
+  transactions          Transaction[]
+  recurringTransactions RecurringTransaction[]
+  incomeEvents          IncomeEvent[]
+  sales                 Sale[]
+  alertRules            AlertRule[]
+  aggregateAlertRules   AlertRule[]            @relation("AlertRuleAccounts")
+  goals                 Goal[]
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+  gocardlessAccountId   String?                @unique
+  // Deliberately GLOBALLY unique, not per-user, in v2.0 - see CLAUDE.md's
+  // "Multi-user architecture". The env-driven sources (LCL/Trade Republic)
+  // are the owner's alone, and TR in particular writes fixed ids
+  // ("tr:cash", "tr:cto"...) that only one user can ever produce; Woob ids
+  // are already namespaced by an institution cuid. The one real collision
+  // left - two users connecting the same physical bank account via
+  // GoCardless - is caught at requisition-link time with an explicit
+  // "already connected by another user" error rather than silently
+  // merging or dropping data.
+  syncId                String?                @unique // e.g. "lcl:FR76XXXX" or "tr:ISIN"
+  // PERMANENT default (unlike the scaffolding defaults elsewhere):
+  // sync/db.py's raw-SQL INSERT doesn't know about this column, and
+  // env-synced accounts belonging to the owner is the intended semantics.
+  userId                String                 @default("user-owner")
+  user                  User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  coOwners              AccountCoOwner[]
+  // Set when the account is part of a company's patrimony rather than its
+  // owner's own: it then leaves the owner's personal net worth (their share
+  // of the company counts instead) and userId is the company's manager.
+  companyId             String?
+  company               Company?               @relation(fields: [companyId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([companyId])
+}
+
+model Holding {
+  id                   String          @id @default(cuid())
+  accountId            String
+  account              Account         @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  ticker               String
+  name                 String?
+  quantity             Decimal         @db.Decimal(24, 10)
+  lastPriceCents       BigInt          @default(0)
+  costBasisCents       BigInt? // total acquisition cost in cents (null = unknown)
+  targetPct            Float? // 0-1 ratio, target share of the account's total value - null means not part of the rebalancing plan
+  currency             HoldingCurrency @default(EUR)
+  nativePriceCents     BigInt? // price as entered, in `currency` - null when currency = EUR (lastPriceCents IS the native price)
+  nativeCostBasisCents BigInt? // cost basis as entered, in `currency` - same null convention
+  fxRateToEur          Float? // EUR per 1 unit of `currency`, captured at entry time - null when currency = EUR
+  alertRules           AlertRule[]
+  basketAlertRules     AlertRule[]     @relation("AlertRuleBasket")
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
+
+  @@unique([accountId, ticker])
+}
+
+model SyncLog {
+  id        String   @id @default(cuid())
+  source    String // "lcl" | "trade_republic" | "woob:<institutionId>"
+  status    String // "success" | "error" | "auth_required"
+  message   String?
+  createdAt DateTime @default(now())
+  // PERMANENT default, same reason as Account.userId: sync/db.py writes
+  // this table via raw SQL. A Woob-source log belongs to the institution's
+  // owner; the env-driven lcl/trade_republic sources belong to the owner.
+  userId    String   @default("user-owner")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([source, createdAt])
+  @@index([userId, source, createdAt])
+}
+
+// Tracks, per sync source, whether it's currently in an unresolved broken
+// streak - one row means "source has been failing since brokenSince, last
+// alerted about it at lastAlertedAt". Deleted the moment that source syncs
+// successfully again, so the *next* failure (if any) starts a brand new
+// streak and alerts immediately rather than staying silently suppressed
+// forever. Exists so checkSyncFailures() alerts once per streak (plus a
+// reminder every REMINDER_INTERVAL_MS while it's still broken) instead of
+// once per failed sync attempt - confirmed the hard way that the latter
+// sends hundreds of emails within minutes once a source has been broken for
+// a while (every failed attempt, whether from the 4h cron or repeated
+// AutoSync-triggered retries, used to write its own SyncLog row that all
+// got alerted on the very first check after being unblocked).
+// Keyed per (user, source), not source alone: two users each syncing their
+// own LCL would otherwise share one dedup row, so one user's alert would
+// silence the other's. App-written only - sync/db.py never touches this
+// table, so unlike Account/SyncLog it needs no DB-level default.
+model SyncFailureState {
+  source        String
+  brokenSince   DateTime @default(now())
+  lastAlertedAt DateTime @default(now())
+  userId        String   @default("user-owner")
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, source])
+}
+
+enum AlertRuleKind {
+  ACCOUNT_BALANCE
+  BUDGET_OVERRUN
+  ACCOUNT_OVERDRAFT
+  INVESTMENT_VALUE
+  HOLDING_PRICE
+  UNREALIZED_GAIN
+  REBALANCING_DRIFT
+  NEW_TRANSACTION
+  // v2.26 - see the AlertRule columns below and dev-docs/alerts.md.
+  DRAWDOWN_FROM_PEAK
+  CATEGORY_SHARE
+  AGGREGATE_BALANCE
+  SCHEDULED_REMINDER
+  DCA_EXECUTION_COUNT
+  EXTERNAL_INDICATOR
+}
+
+// DRAWDOWN_FROM_PEAK on a market index rather than one of the user's holdings.
+enum MarketIndex {
+  MSCI_WORLD
+  SP500
+  CAC40
+}
+
+// SCHEDULED_REMINDER: a day of the year, or the fifth anniversary of a PEA's
+// first pay-in (accountId).
+enum ReminderSource {
+  FIXED_DATE
+  PEA_FIFTH_ANNIVERSARY
+}
+
+// DCA_EXECUTION_COUNT: the period the purchases are counted over.
+enum DcaPeriod {
+  MONTH
+  QUARTER
+  YEAR
+}
+
+// EXTERNAL_INDICATOR: a public figure fetched at check time.
+enum ExternalIndicator {
+  BTC_MVRV_ZSCORE
+}
+
+// CATEGORY_SHARE: where the share stands against its min/max, for edge triggering.
+enum ShareState {
+  BELOW
+  WITHIN
+  ABOVE
+}
+
+enum GainUnit {
+  PERCENT
+  AMOUNT
+}
+
+// NEW_TRANSACTION only - null means "both debits and credits", not "unset".
+enum TransactionAlertDirection {
+  DEBIT
+  CREDIT
+}
+
+// User-defined alert rules - a parallel mechanism alongside the 3 fixed
+// v1.5 triggers on UserSettings (netWorthAlertThresholdCents et al.), which
+// stay untouched - see CLAUDE.md's "Alerts & webhooks". One row per rule;
+// `kind` decides which field group below is meaningful, same
+// type-conditional-nullable-fields convention Account already uses for its
+// LOAN/INVESTMENT-only fields - just shared across more than two kinds here.
+model AlertRule {
+  id      String        @id @default(cuid())
+  kind    AlertRuleKind
+  active  Boolean       @default(true)
+  // Optional text appended to the generated alert body - null means just
+  // the auto-generated sentence.
+  message String?
+
+  // Shared by ACCOUNT_BALANCE, ACCOUNT_OVERDRAFT, INVESTMENT_VALUE, and
+  // HOLDING_PRICE, plus UNREALIZED_GAIN when gainUnit = AMOUNT - all the
+  // exact same "current cents value crosses balanceThresholdCents"
+  // edge-triggered shape (evaluateAccountBalanceAlert), just a different
+  // source for "current" per kind (fiat balance, investment/crypto market
+  // value, a single holding's price, or a computed gain) - kept as shared
+  // columns rather than one pair per kind to avoid schema bloat for what's
+  // mathematically the same comparison every time. The "balance"-flavored
+  // names predate this reuse (ACCOUNT_BALANCE was the only kind that had
+  // them) and were kept as-is rather than renamed, to avoid a risky
+  // column-rename migration against already-deployed self-hosted installs'
+  // real rule data. accountId is only ever null for UNREALIZED_GAIN (null =
+  // aggregate across every investment/crypto account); every other kind
+  // above requires a specific account, enforced in the create/update
+  // action. onDelete: Cascade (not Transaction/RecurringTransaction's
+  // SetNull-on-Category convention) - a rule whose account/holding/category
+  // was deleted has no purpose left; a nulled-out rule would sit dead in
+  // the list instead of just disappearing with it.
+  accountId             String?
+  account               Account? @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  balanceThresholdCents BigInt?
+  // Edge-triggered dedup, same semantics as UserSettings.netWorthAlertLastAbove
+  // (null = never evaluated, fires only when the crossing direction flips).
+  balanceLastAbove      Boolean?
+
+  // HOLDING_PRICE - a specific position's lastPriceCents (already
+  // EUR-converted at entry time for foreign-currency holdings, see
+  // Holding.fxRateToEur) crosses balanceThresholdCents, reusing the two
+  // fields above for the actual comparison/dedup. Also the account/holding
+  // scope for REBALANCING_DRIFT below (same picker shape - one specific
+  // position), which reuses gainThresholdPct/balanceLastAbove instead of
+  // this pair, since drift is a points comparison, not a cents one.
+  holdingId String?
+  holding   Holding? @relation(fields: [holdingId], references: [id], onDelete: Cascade)
+
+  // UNREALIZED_GAIN only, when gainUnit = PERCENT - gain/costBasis*100
+  // crosses this instead of balanceThresholdCents. A separate field rather
+  // than overloading balanceThresholdCents as "either cents or a raw
+  // percent number", so a stored value's unit is never ambiguous.
+  // Also reused by REBALANCING_DRIFT (gainUnit stays null there - it's the
+  // only other kind using this column) to mean "drift points from target",
+  // not a gain percentage - same rationale as balanceThresholdCents being
+  // reused across dissimilarly-named kinds above: it's mathematically the
+  // same edge-triggered "float crosses a threshold" comparison
+  // (evaluatePercentAlert), just fed |driftPts| instead of a gain %.
+  gainUnit         GainUnit?
+  gainThresholdPct Float?
+
+  // BUDGET_OVERRUN only. Threshold comes from Category.budgetCents itself,
+  // not duplicated here.
+  categoryId                   String?
+  category                     Category? @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  // Re-arms every calendar month, unlike the one-way loan flag or the
+  // two-way balance/net-worth flip - stores which period ("YYYY-MM", UTC)
+  // this rule last fired for, so a rule that fired in July can fire again
+  // in August even though spend never "un-overran" in between.
+  budgetOverrunLastFiredPeriod String?
+
+  // NEW_TRANSACTION only (v1.17) - the one kind that isn't a threshold
+  // crossing, so it can't reuse balanceLastAbove's edge-trigger dedup.
+  // accountId above is reused as the scope (null = every account, same
+  // "null is valid input" precedent as UNREALIZED_GAIN's aggregate mode);
+  // balanceThresholdCents above is reused as a minimum absolute amount to
+  // alert on (null = no minimum), not a crossing value.
+  transactionDirection      TransactionAlertDirection?
+  // The cursor: transactions with createdAt after this are "new" and
+  // eligible to fire. null means never evaluated - the rule's first-ever
+  // check sets this to the latest already-matching transaction's createdAt
+  // without firing (same never-fire-on-first-check convention as
+  // netWorthAlertLastAbove), so creating the rule doesn't dump an account's
+  // entire history into one notification. Deliberately NOT reset when
+  // balanceThresholdCents/transactionDirection are edited later, unlike a
+  // crossing threshold's own dedup flag - this cursor means "already told
+  // the user about this transaction," which stays true regardless of a
+  // later filter change.
+  lastNotifiedTransactionAt DateTime?
+
+  // ── v2.26 kinds. Every column is nullable and read by its own kind only. ──
+  // DRAWDOWN_FROM_PEAK: holdingId or marketIndex; levelsPct are drawdowns in %
+  // (10, 20, 30). EXTERNAL_INDICATOR: levelsPct are the indicator's own values
+  // (0, 3, 5, 7). lastLevelIndex is how many levels the value is at or above;
+  // null = never evaluated, which records it without firing.
+  marketIndex    MarketIndex?
+  levelsPct      Float[]            @default([])
+  lastLevelIndex Int?
+  indicator      ExternalIndicator?
+  // CATEGORY_SHARE: an allocation key (crypto, savings...) or the holdings in
+  // basketHoldings, as a % of gross assets, kept between minPct and maxPct.
+  shareCategory  String?
+  basketHoldings Holding[]          @relation("AlertRuleBasket")
+  minPct         Float?
+  maxPct         Float?
+  lastShareState ShareState?
+  // AGGREGATE_BALANCE: these accounts summed against balanceThresholdCents,
+  // edge-triggered on balanceLastAbove like ACCOUNT_BALANCE.
+  accounts       Account[]          @relation("AlertRuleAccounts")
+  // SCHEDULED_REMINDER: once per occurrence, leadDays before it.
+  reminderSource ReminderSource?
+  reminderMonth  Int?
+  reminderDay    Int?
+  leadDays       Int?
+  lastFiredOn    DateTime?
+  // DCA_EXECUTION_COUNT (holdingId): fewer than minCount executed purchases in
+  // a closed period fires once for that period.
+  minCount          Int?
+  dcaPeriod         DcaPeriod?
+  lastCheckedPeriod String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  // Direct owner, not transitive via accountId: accountId is legitimately
+  // null for UNREALIZED_GAIN ("across every investment/crypto account") and
+  // NEW_TRANSACTION ("every account"), which must mean "every account *I*
+  // can see", so the rule needs its own owner regardless.
+  userId    String   @default("user-owner")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([active])
+  @@index([userId])
+}
+
+// One row per user-defined savings goal (v1.14) - replaces
+// UserSettings.savingsGoalCents's single global figure, which stays in
+// the schema unused (see that field's own comment) rather than being
+// dropped, per this repo's non-destructive-migration convention
+// (taxRatePea/Cto/Crypto follow the same pattern for a superseded column).
+//
+// accountId: null means the goal tracks total net worth (grossAssets -
+// totalLiabilities) - the exact math the old single global goal always
+// did. accountId: <id> means the goal tracks that one account's current
+// value instead. Both are equally normal, everyday choices - unlike
+// AlertRule's UNREALIZED_GAIN kind (where null accountId is the only
+// option that kind offers), a null accountId here is not a fallback, it's
+// "track my whole net worth" as a first-class goal shape.
+//
+// onDelete: Cascade (not SetNull) on accountId - same reasoning as
+// AlertRule's own accountId FK: a null accountId means something
+// different here ("track total net worth"), so silently falling back to
+// that when a linked account is deleted would silently change what the
+// goal measures instead of just removing the goal that no longer makes
+// sense. LOAN accounts are excluded from the picker entirely (see
+// lib/actions/goals.ts) - a loan is a liability, not something to save
+// toward - matching lib/domain/analytics.ts's own assetRows exclusion of
+// LOAN accounts for the same reason, so the picker and the value-lookup
+// source stay in agreement by construction.
+enum GoalBasis {
+  NET_WORTH
+  FINANCIAL
+}
+
+model Goal {
+  id          String    @id @default(cuid())
+  name        String
+  targetCents BigInt
+  targetDate  DateTime?
+  accountId   String?
+  account     Account?  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  // Only for a goal on the whole portfolio (accountId null): net worth after
+  // tax, or the financial part of it, without the cars (v2.24).
+  basis       GoalBasis @default(NET_WORTH)
+  createdAt   DateTime  @default(now())
+  // Direct owner for the same reason as AlertRule: a null accountId means
+  // "track my whole net worth", which is inherently per-user.
+  userId      String    @default("user-owner")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// A rate this account carried BEFORE a given date - the shape a regulated
+// savings rate actually has, and the one the year-end estimate needs.
+//
+// The estimate applies one rate to all 24 fortnights, and a French regulated
+// rate moves twice a year: in 2026 the Livret A paid 1.5% until 31 July and
+// 1.7% from 1 August. Whichever single number was stored, the year's figure
+// was wrong on one side of that date - not by rounding, by the whole spread
+// over half a year.
+//
+// Rows say what the rate WAS, not what it BECAME, and that is what lets one
+// row express one change: "1.5% until 2026-08-01", with Account.
+// interestRatePct still holding today's 1.7%. Storing it the other way round
+// would need two rows to say the same thing and would leave "before the first
+// row" undefined. The rate on a day is the earliest row whose `until` is
+// after it, and today's rate when none is - see rateAtDate in
+// lib/domain/savings-projection.ts.
+//
+// `until` is exclusive: a row until 2026-08-01 covers 31 July and not 1
+// August. Unique per account so the same boundary cannot be recorded twice
+// with two different answers.
+model AccountInterestRate {
+  id        String   @id @default(cuid())
+  accountId String
+  account   Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  ratePct   Float
+  until     DateTime
+  createdAt DateTime @default(now())
+
+  @@unique([accountId, until])
+  @@index([accountId, until])
+}
+
+model HistoricalBalance {
+  id           String   @id @default(cuid())
+  accountId    String
+  account      Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  balanceCents BigInt
+  // In Account.currency, and the EUR per unit balanceCents was derived with.
+  // Both null on an EUR account (balanceCents IS the native figure).
+  nativeBalanceCents BigInt?
+  fxRate             Float?
+  recordedAt   DateTime @default(now())
+
+  @@index([accountId, recordedAt])
+}
+
+/// Instance-wide settings, one row (id "singleton"). `baseCurrency` is the
+/// unit every *Cents column is in (dev-docs/currencies.md, step 2): settled at
+/// the first boot by lib/services/instance-config.ts and never changed by a
+/// variable afterwards - changing it with data in place is a conversion, not
+/// a setting.
+model InstanceConfig {
+  id           String   @id @default("singleton")
+  baseCurrency String
+  createdAt    DateTime @default(now())
+}
+
+/// Daily exchange rates, shared by the app and the sync service: `rate` is
+/// `base` per 1 unit of `currency` on `day`. `base` is in the key so a
+/// configurable base currency (dev-docs/currencies.md, step 2) never has to
+/// invalidate the table.
+model ExchangeRate {
+  base      String   @default("EUR")
+  currency  String
+  day       DateTime @db.Date
+  rate      Float
+  fetchedAt DateTime @default(now())
+
+  @@id([base, currency, day])
+}
+
+model Transaction {
+  id                   String             @id @default(cuid())
+  accountId            String
+  account              Account            @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  syncId               String             @unique // woob transaction id - used for deduplication
+  date                 DateTime
+  label                String
+  amountCents          BigInt // positive = credit, negative = debit
+  // In the account's currency, and the EUR per unit amountCents was derived
+  // with - same null convention as HistoricalBalance.
+  nativeAmountCents    BigInt?
+  fxRate               Float?
+  categoryId           String?
+  category             Category?          @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  // GoCardless-only (PSD2's Berlin Group schema) - the card network's own
+  // 4-digit merchant classification, when the account's bank actually
+  // populates it (optional per the spec, so this is null for most
+  // transactions - Woob/Trade Republic/CSV import never set it, they have
+  // no equivalent field at all). See "Automatic categorization" in
+  // CLAUDE.md: a more authoritative signal than free-text label matching
+  // when present, since it's assigned by the card network at merchant
+  // registration time rather than guessed from a label substring.
+  merchantCategoryCode String?
+  // A portfolio movement, not household spending: buying or selling a
+  // security, a savings-plan execution, cash moving into a PEA envelope.
+  //
+  // A broker's cash account is typed CHECKING because that is what it is -
+  // money sits there and a card spends it - so every debit on it counted as
+  // spending. Measured on a real instance: in one month the actual bank
+  // account showed 8 EUR of spending while the brokerage account showed
+  // -2 000 EUR, almost all of it two share purchases, making "reste à
+  // vivre" describe nothing. Across its whole history, 323 of the rows the
+  // app asked the user to categorise were stock orders.
+  //
+  // Deliberately NOT solved by excluding the account: the same account also
+  // carries 293 rows of real card spending (supermarkets, restaurants), so
+  // the distinction has to be made per transaction, not per account.
+  isSecuritiesMovement Boolean            @default(false)
+  // The bank's OWN name for what this movement is, when it supplies one.
+  // Trade Republic's timeline carries an eventType on every item
+  // ("CARD_SUCCESSFUL_TRANSACTION", "INTEREST_PAYOUT",
+  // "ACCOUNT_TRANSFER_INCOMING"...) and the sync read the title and the
+  // amount and threw it away - so a 105 EUR card payment and a 105 EUR
+  // incoming transfer two days apart on another account were, to the
+  // internal-transfer matcher, indistinguishable, and it paired them.
+  //
+  // Kept as the raw upstream string rather than mapped onto an enum of our
+  // own: the vocabulary belongs to the bank and has already changed under
+  // this project once (see the real-time listener's topic names), so a
+  // mapping would silently misfile whatever it did not recognise. Null for
+  // every other source, and for every row synced before this existed - there
+  // is nothing to backfill it from, which is why the pairing exclusion it
+  // drives only applies going forward.
+  sourceEventType      String?
+  // v2.24 - what this row is as an investment flow, when the user said so
+  // (scripts/reclassify-flows.ts). Null = inferred every time from the
+  // markers above (lib/domain/flows.ts): storing the inferred kind too would
+  // make two sources of truth that drift apart at the next sync.
+  flowKindOverride     FlowKind?
+  createdAt            DateTime           @default(now())
+  // Reverse side of IncomeEvent.transactionId - lets "Mark as income"
+  // (see IncomeEvent below) tell whether this transaction already has one,
+  // so the same real-world payment can't be double-recorded.
+  incomeEvent          IncomeEvent?
+  sale                 Sale? // the disposal this credit paid for, when the sync matched one
+  // Set by detectInternalTransferPairs (lib/domain/internal-transfers.ts)
+  // when this transaction is matched with an opposite-signed transaction
+  // of the same absolute amount on a different account within a few days -
+  // a real gap found in production: a French bank's generic transfer
+  // label ("VIREMENT SEPA") is reused for both internal transfers and real
+  // external payments with no way to tell them apart from text alone, so
+  // an internal transfer was getting auto-categorized as income. Once
+  // flagged true, autoCategorizeTransactions never assigns it a category
+  // automatically (it isn't real income or spending) - the flag doesn't
+  // block a manual categorization, only the automatic sources.
+  isInternalTransfer   Boolean            @default(false)
+  // Three states, not two. isInternalTransfer above is the *effective*
+  // answer every read query uses; this column says who decided it.
+  //
+  // null  - nobody has ruled on this row, the detector owns it and may
+  //         flag, re-pair or un-flag it on any later pass.
+  // true  - a person marked it as a transfer.
+  // false - a person marked it as NOT a transfer.
+  //
+  // Without this column the detector's own candidate pool
+  // (isInternalTransfer = false) silently swallowed the second case: a row
+  // un-marked by hand went straight back into the pool and was re-flagged
+  // by the very next sync, so "this is real income, not a transfer" never
+  // survived. A person's decision is now excluded from the pool in both
+  // directions and nothing automatic can overwrite it.
+  internalTransferManual Boolean?
+  // The other leg of the pair, when the detector matched one. A soft
+  // reference (no FK) - it is only ever read as "is this id in the pool I
+  // am re-deriving", so a deleted counterpart simply stops matching and
+  // the row is left alone rather than dangling into an error.
+  //
+  // It exists so a flag can be *revoked*: a pass that re-derives its own
+  // pairings must be able to tell a pairing that no longer holds from one
+  // whose other leg sits on an account it cannot see. Only the first is
+  // safe to undo - undoing the second would have two users' passes flag
+  // and un-flag the same co-owned row forever.
+  internalTransferPairId String?
+  // A transaction with splits has categoryId = null at the top level - the
+  // category breakdown lives entirely in these rows instead. Enforced by
+  // setTransactionSplits (lib/actions/transaction-splits.ts), never a raw
+  // write. See CLAUDE.md's "Split transactions" for why every
+  // "categoryId: null" query elsewhere in the app that means "genuinely
+  // uncategorized" also needs a "splits: { none: {} }" guard alongside it.
+  splits               TransactionSplit[]
+  // v2.14: the user's own words about a transaction, and free tags - never
+  // written by the sync service, whose INSERT names its columns and whose one
+  // UPDATE only touches the label (sync/db.py).
+  note                 String?
+  tags                 String[]           @default([])
+
+  @@index([accountId, date])
+  @@index([categoryId])
+  @@index([isInternalTransfer])
+  @@index([tags], type: Gin)
+}
+
+// One category's portion of a split transaction - see CLAUDE.md's "Split
+// transactions". amountCents is signed, same convention as
+// Transaction.amountCents; every split row for one transaction must sum
+// exactly to that transaction's own amountCents (validated in
+// setTransactionSplits, not enforced by the schema itself). categoryId is
+// nullable with onDelete: SetNull, same as Transaction.categoryId - a
+// split whose category gets deleted keeps its allocated amount (still
+// counts toward the transaction's total) but drops out of any
+// category-specific total, rather than losing the split breakdown outright.
+model TransactionSplit {
+  id            String      @id @default(cuid())
+  transactionId String
+  transaction   Transaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  categoryId    String?
+  category      Category?   @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  amountCents   BigInt
+  createdAt     DateTime    @default(now())
+
+  @@index([transactionId])
+  @@index([categoryId])
+}
+
+// EXPENSE is the default and by far the more common case (this app's
+// budgeting concept has always meant spending) - INCOME is explicit,
+// chosen at creation, never inferred from a category's transaction
+// history. /budgets only ever lists EXPENSE categories (a "budget" cap
+// has no meaning for income); /income lists INCOME categories alongside
+// its own IncomeEvent-based dividend/interest tracking - see CLAUDE.md's
+// "Interest & dividend income tracking" for why those stay two separate,
+// parallel mechanisms rather than merging into one.
+enum CategoryKind {
+  EXPENSE
+  INCOME
+  // v2.21: money set aside - savings and investing. Never counted as
+  // spending or income; budgetCents, when set, is a monthly target to reach
+  // rather than a cap (lib/domain/set-aside.ts).
+  SAVINGS
+}
+
+model Category {
+  id                      String                 @id @default(cuid())
+  // Unique per user, not globally - each user has their own category set.
+  // On a co-owned account, whichever co-owner categorizes a transaction
+  // does so with THEIR category (last write wins); budgets therefore
+  // aggregate strictly per category owner. See CLAUDE.md's "Multi-user
+  // architecture" for why that beats a per-user assignment junction.
+  name                    String
+  color                   String // hex, e.g. "#6366f1"
+  kind                    CategoryKind           @default(EXPENSE)
+  budgetCents             BigInt? // monthly envelope - null means no budget set, and meaningless for an INCOME category (no cap concept for income)
+  budgetRolloverEnabled   Boolean                @default(false) // unused envelope carries into next month instead of resetting to zero - meaningless without budgetCents set, same as above
+  budgetRolloverEnabledAt DateTime? // anchor for the carry computation - only months from here onward count, so re-enabling after a pause doesn't resurrect a stale carry. Reset to null whenever rollover is turned off; set to now() on the off->on transition, left untouched while already on (see lib/actions/categories.ts)
+  transactions            Transaction[]
+  transactionSplits       TransactionSplit[]
+  recurringTransactions   RecurringTransaction[]
+  alertRules              AlertRule[]
+  createdAt               DateTime               @default(now())
+  userId                  String                 @default("user-owner")
+  user                    User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, name])
+  @@index([userId])
+}
+
+enum RecurringFrequency {
+  WEEKLY
+  MONTHLY
+  YEARLY
+}
+
+model RecurringTransaction {
+  id            String             @id @default(cuid())
+  accountId     String
+  account       Account            @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  label         String
+  amountCents   BigInt // positive = income, negative = expense
+  categoryId    String?
+  category      Category?          @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  frequency     RecurringFrequency @default(MONTHLY)
+  intervalCount Int                @default(1) // e.g. frequency=WEEKLY, intervalCount=2 → every 2 weeks
+  anchorDate    DateTime // a real known occurrence - day/weekday/month is derived from this
+  active        Boolean            @default(true)
+  autoDetected  Boolean            @default(false) // created by confirming a detected suggestion vs manually
+  // The cadence is regular but the amount is not - a salary with bonuses, a
+  // benefit recalculated each quarter, a dividend. amountCents is then a
+  // median, and isMissed must stop comparing against it: a salary of 1 500 EUR
+  // landing against a stored 900 would otherwise read as MISSED on the month
+  // it was actually paid. Detected for CREDITS only, see lib/domain/recurring.ts.
+  amountVaries  Boolean            @default(false)
+  // When the user said "stop suggesting this". Distinct from `active`, which
+  // means paused-but-still-mine: before this, dismissing a suggestion and
+  // pausing a real template produced identical rows, so a dismissal appeared
+  // in the visible list wearing a "Paused" badge - dismissing ADDED clutter.
+  //
+  // It also fixes a reported dead end: deleting a confirmed recurring
+  // transaction removed its row, and detectCandidates keys off the rows that
+  // exist, so the pattern was re-suggested on the very next render with no way
+  // to ever be rid of it (reproduced: 7 suggestions -> delete -> 8). Delete now
+  // leaves this tombstone instead of vanishing.
+  dismissedAt   DateTime?
+  // The new price the user was last alerted about (v2.20), so a price
+  // increase notifies once, not on every sync until the template is updated.
+  // A record of a notification sent, like Account.loanPaidOffAlertSent.
+  priceAlertedCents BigInt?
+  createdAt     DateTime           @default(now())
+
+  @@index([accountId])
+}
+
+enum IncomeType {
+  DIVIDEND
+  INTEREST
+}
+
+model IncomeEvent {
+  id               String       @id @default(cuid())
+  accountId        String
+  account          Account      @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  type             IncomeType
+  ticker           String? // e.g. "AAPL" - ties a DIVIDEND to a specific holding; null for INTEREST or an unattributed dividend
+  amountCents      BigInt // gross amount received
+  taxWithheldCents BigInt? // foreign withholding tax (e.g. 15% US treaty rate) - null means none withheld
+  date             DateTime
+  createdAt        DateTime     @default(now())
+  // Set when this row was created via "Mark as income" from an actual
+  // Transaction row (amount/date pre-filled from it) rather than typed
+  // from scratch - null for pre-existing rows and for anyone who still
+  // prefers the manual /income form. @unique so the same real payment can't
+  // be marked as income twice. onDelete: SetNull, not Cascade: deleting the
+  // source transaction (or its account) shouldn't destroy an already
+  // fiscally-relevant income record - the record just loses its
+  // provenance link.
+  transactionId    String?      @unique
+  transaction      Transaction? @relation(fields: [transactionId], references: [id], onDelete: SetNull)
+
+  @@index([accountId, date])
+}
+
+enum IncomeTaxOption {
+  PFU
+  BAREME
+}
+
+// A tax year whose tax on realised gains the user has paid (v2.24). Until
+// then that tax is a debt in net worth after tax; a year past its due date
+// counts as settled anyway (lib/domain/tax-due.ts).
+model TaxYearSettlement {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  year      Int
+  paidAt    DateTime @default(now())
+
+  @@unique([userId, year])
+}
+
+model Sale {
+  id             String   @id @default(cuid())
+  accountId      String
+  account        Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  ticker         String
+  quantity       Decimal  @db.Decimal(24, 10)
+  proceedsCents  BigInt // gross sale proceeds
+  costBasisCents BigInt // cost basis of the sold portion (average-cost method)
+  date           DateTime
+  createdAt      DateTime @default(now())
+  // v2.24 - sales the sync saw happen. A synced position that shrinks or
+  // disappears is recorded here (source SYNC), first with proceeds estimated
+  // at the last known price, then matched to the broker's own sale credit
+  // (transactionId), which carries the real net proceeds. The instrument name
+  // is what that credit's label starts with; the ticker (an ISIN) is not in it.
+  name           String?
+  source         SaleSource   @default(MANUAL)
+  estimated      Boolean      @default(false)
+  transactionId  String?      @unique
+  transaction    Transaction? @relation(fields: [transactionId], references: [id], onDelete: SetNull)
+  // v2.24, crypto only - the whole crypto portfolio just before this sale:
+  // its value and its summed cost basis, what the French global-portfolio
+  // method reads (lib/domain/crypto-global-method.ts). Only knowable at the
+  // moment of the sale, so captured then (sell dialog, sync); null for older
+  // sales, which fall back to their own cost basis.
+  portfolioValueBeforeCents BigInt?
+  portfolioCostBeforeCents  BigInt?
+
+  @@index([accountId, date])
+}
+
+/// What a ledger row is to the investment portfolio (lib/domain/flows.ts).
+enum FlowKind {
+  EXTERNAL_DEPOSIT // money from outside the user's accounts into an investment account
+  EXTERNAL_WITHDRAWAL // money out of an investment account to outside the user's accounts
+  INTERNAL_TRANSFER // between two of the user's own accounts (a PEA pay-in from a broker's cash account included)
+  BUY
+  SELL
+  DIVIDEND
+  FEE
+  TAX
+}
+
+enum SaleSource {
+  MANUAL // typed in the sell dialog
+  SYNC // seen by the sync as a position that shrank or disappeared
+}
+
+// One row per user as of v2.0 (was a single "singleton" row). The legacy
+// singleton row is re-pointed to the owner by the v2 migration, keeping its
+// id so nothing that stored a reference to it breaks.
+model UserSettings {
+  id                          String   @id @default(cuid())
+  userId                      String   @unique @default("user-owner")
+  user                        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  salaryNetCents              BigInt   @default(0)
+  monthlyExpensesCents        BigInt   @default(0)
+  // VESTIGIAL as of v1.14 - superseded by the Goal model (see its own
+  // comment). Kept, not dropped, per this repo's non-destructive-migration
+  // convention; no longer read or written anywhere in app code.
+  savingsGoalCents            BigInt   @default(5000000)
+  monthlySavedCents           BigInt   @default(0)
+  // Which country's wrappers and default rates the UI suggests - a preset
+  // key, never an input to any computation (see lib/domain/tax-locale.ts).
+  // Nullable and defaulting to NOTHING on purpose: a self-hoster who has not
+  // said where they live must not silently inherit French wrappers, which is
+  // the whole assumption this field exists to remove. The migration that
+  // added it backfills existing rows to "FR", because those instances WERE
+  // French by construction - the app had no other option before v2.4.
+  country                     String?
+  // Superseded by the country preset above as of v2.4, kept per this repo's
+  // non-destructive-migration convention. Still read as the fallback
+  // suggestion for a France-configured instance so existing installs see no
+  // change; new accounts take their suggestion from the preset instead.
+  //
+  // taxRatePea's default was 0.172 (17.2% social levies) until the rate
+  // changed to 18.6% (confirmed 2026-09, see lib/domain/tax-locale.ts's
+  // FR_SOCIAL_LEVIES_RATE) - migration 20260907191649_update_fr_pfu_rates
+  // bumps any existing row still sitting on the old default, without
+  // touching a row the user has deliberately customised. taxRateCto/Crypto
+  // are unaffected: 12.8% income tax + 18.6% social levies is still 31.4%.
+  taxRatePea                  Float    @default(0.186)
+  taxRateCto                  Float    @default(0.314)
+  taxRateCrypto               Float    @default(0.314)
+  // v2.24 tax profile (France). Never applied on its own: it computes the
+  // three suggested rates above, which the user then copies onto accounts
+  // (lib/domain/tax-profile.ts). PFU = flat 12.8 % income tax; BAREME = the
+  // progressive scale (box 2OP), at marginalIncomeTaxRate.
+  incomeTaxOption             IncomeTaxOption @default(PFU)
+  marginalIncomeTaxRate       Float    @default(0.11)
+  socialLeviesRate            Float    @default(0.186)
+  // VESTIGIAL as of v2.0 - TOTP moved to User (per-user 2FA). Kept, not
+  // dropped, per this repo's non-destructive-migration convention; the v2
+  // migration copies these values onto the owner's User row. No longer read
+  // or written anywhere in app code.
+  totpSecret                  String?
+  totpEnabled                 Boolean  @default(false)
+  totpBackupCodes             String[] @default([])
+  // VESTIGIAL as of v2.0 - app-lock moved to User (per-user), same
+  // non-destructive convention as the TOTP fields above; the v2 migration
+  // copies these onto the owner's User row.
+  //
+  // (Original rationale, kept for context.) App-lock (WebAuthn) -
+  // deliberately independent of AUTH_ENABLED/totp
+  // above, same "independent of AUTH_ENABLED" precedent as ShareLink: a
+  // fast local unlock for an already-installed, already-trusted PWA, not a
+  // replacement for the server-side session AUTH_ENABLED provides.
+  // appLockChallenge is transient per-ceremony state (registration or
+  // authentication, never both at once for a single-user app) - same
+  // "single reusable slot, safe to overwrite an abandoned attempt" trust
+  // model as totpSecret above during setup.
+  appLockEnabled              Boolean  @default(false)
+  appLockChallenge            String?
+  // Alert channels - blank/null = that channel is disabled, same "leave
+  // blank to disable" convention as every optional integration in
+  // .env.example. smtpPassword is plaintext, same trust model as
+  // totpSecret above.
+  ntfyTopicUrl                String?
+  // Bearer token for a self-hosted ntfy server with auth-default-access=deny-all
+  // (see README's "Self-hosted alerts" section) - blank when pointed at the
+  // public ntfy.sh anonymously, which has no auth to send.
+  ntfyAuthToken               String?
+  alertEmailTo                String?
+  smtpHost                    String?
+  smtpPort                    Int?
+  smtpUser                    String?
+  smtpPassword                String?
+  smtpFrom                    String?
+  // Send through the instance's mail server (InstanceSettings.smtp*) rather
+  // than the smtp* columns above, which are then ignored. The only way a
+  // member reaches the instance's own network: a personal SMTP host must be
+  // a public one (lib/services/smtp-relay-policy.ts).
+  useInstanceMail             Boolean  @default(false)
+  // Independent on/off per channel, layered on top of "is it configured"
+  // above - a user with both ntfy and email filled in couldn't previously
+  // choose to receive through only one of them (dispatchAlert fanned out to
+  // every configured channel unconditionally). Default true so an existing
+  // install with a channel already configured keeps firing through it
+  // exactly as before; unlike the config fields themselves, these two are
+  // meaningless (never read) when their own channel isn't configured at all.
+  ntfyEnabled                 Boolean  @default(true)
+  emailAlertsEnabled          Boolean  @default(true)
+  // Web Push - a 3rd alert channel alongside ntfy/email, same independent
+  // on/off toggle convention as the two above. vapidPublicKey/vapidPrivateKey
+  // are generated once by the app itself on first use (lib/services/
+  // notifications.ts's getOrCreateVapidKeys()), never something a
+  // self-hoster configures - same "app generates it, not the user"
+  // precedent as totpSecret. Meaningless (never read) until at least one
+  // PushSubscription row exists, same "meaningless when unconfigured"
+  // convention as ntfyEnabled/emailAlertsEnabled above.
+  webPushEnabled              Boolean  @default(true)
+  // VESTIGIAL as of v2.0 - VAPID keys identify the SERVER, not a person,
+  // so they moved to InstanceSettings. Kept per the non-destructive
+  // convention; the v2 migration copies them there. Regenerating them
+  // would still invalidate every registered subscription, now across all
+  // users.
+  vapidPublicKey              String?
+  vapidPrivateKey             String?
+  // Net worth alert - blank threshold = disabled. netWorthAlertLastAbove is
+  // dedup state (null = never evaluated yet): the alert only fires when the
+  // crossing direction actually flips, not on every check while it stays
+  // above/below.
+  netWorthAlertThresholdCents BigInt?
+  netWorthAlertLastAbove      Boolean?
+  // Per-trigger opt-out for the two triggers that don't already have one -
+  // net worth's off-switch is its blank threshold above. Default true so
+  // existing installs keep today's behavior (both were always-on before
+  // these fields existed).
+  loanAlertsEnabled           Boolean  @default(true)
+  syncFailureAlertsEnabled    Boolean  @default(true)
+  // Degradation alert for the Analytics sector-exposure chart's Yahoo Finance
+  // crumb-based ETF path (see CLAUDE.md's "Full sector-exposure breakdown") -
+  // default false, unlike the two toggles above, since this is a brand new
+  // notification category with no pre-existing always-on behavior to
+  // preserve for existing installs.
+  sectorDataAlertsEnabled     Boolean  @default(false)
+  // v2.20: a recurring expense charged at a higher price. Default true,
+  // unlike the sector-data toggle above: that one reports the app's own
+  // degradation, this one money leaving the user's account, and it only
+  // fires when a price actually rises.
+  priceIncreaseAlertsEnabled  Boolean  @default(true)
+  updatedAt                   DateTime @updatedAt
+}
+
+// Plaintext token, same trust model as UserSettings.totpSecret above - the
+// point of a share link is being re-copied/re-shared later, so hashing it
+// would force a "copy now or lose it forever" UX. Unguessability comes from
+// entropy (32 random bytes, see lib/domain/share-links.ts), not from hiding
+// it server-side.
+model ShareLink {
+  id                  String    @id @default(cuid())
+  token               String    @unique
+  /// SHA-256 of the token, which is how it is looked up now that `token`
+  /// itself is encrypted: AES-GCM uses a random IV, so the same token
+  /// encrypts differently every time and cannot be matched on. A plain
+  /// digest is enough here and would not be for a password - these are 256
+  /// random bits, so there is no dictionary to run against them.
+  /// Nullable only so the backfill can run on an existing instance; every
+  /// row written after v2.10.6 has one.
+  tokenHash       String?   @unique
+  label               String?
+  createdAt           DateTime  @default(now())
+  expiresAt           DateTime?
+  lastAccessedAt      DateTime?
+  // Deliberate opt-in, default false: both surface more detail than the
+  // dashboard-only view this link originally shipped with, and this link
+  // may be reachable from the public internet - see "Read-only share links"
+  // in CLAUDE.md. Set once at creation (createShareLink), no edit path -
+  // same convention as label/expiresAt above.
+  includeHoldings     Boolean   @default(false)
+  includeTransactions Boolean   @default(false)
+  // The link exposes exactly its owner's OWN portfolio (their accounts +
+  // co-owned ones), never a portfolio merely granted to them for reading -
+  // otherwise a read-only guest could mint a public link over someone
+  // else's data that outlives the grant. See baseAccountIds() in
+  // lib/auth-context.ts.
+  userId              String    @default("user-owner")
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// Read-only REST API key (Settings -> API, see CLAUDE.md's "Public REST
+// API") - deliberately its own model, not a reuse of ShareLink, even though
+// both are unguessable-entropy bearer tokens: a ShareLink is meant for a
+// specific other person to view a specific page, an ApiKey is meant for the
+// owner's own tools (Home Assistant, a custom dashboard) to call a small
+// set of JSON endpoints - different audience, different revocation
+// granularity, conflating them would make either one's semantics fuzzy.
+// token is plaintext, same trust model as ShareLink.token/
+// UserSettings.totpSecret/Institution.woobPassword - the DB isn't hardened
+// against server compromise, so hashing this one field buys little, and
+// unlike a "shown once" GitHub-style token it needs to stay re-copyable
+// (Settings -> API keeps a Copy button, no re-generation ceremony).
+model ApiKey {
+  id         String    @id @default(cuid())
+  token      String    @unique
+  /// SHA-256 of the token, which is how it is looked up now that `token`
+  /// itself is encrypted: AES-GCM uses a random IV, so the same token
+  /// encrypts differently every time and cannot be matched on. A plain
+  /// digest is enough here and would not be for a password - these are 256
+  /// random bits, so there is no dictionary to run against them.
+  /// Nullable only so the backfill can run on an existing instance; every
+  /// row written after v2.10.6 has one.
+  tokenHash       String?   @unique
+  label      String?
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+  // Same own-portfolio-only scoping rule as ShareLink above.
+  userId     String    @default("user-owner")
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// One row per registered WebAuthn authenticator (Settings -> "Verrouillage
+// de l'appli") - a device's platform authenticator (Touch ID, Windows
+// Hello, Android biometric) gets its own key pair, so a user with the PWA
+// installed on both a phone and a laptop registers two separate rows here,
+// each independently revocable. publicKey/counter are the standard WebAuthn
+// verification pair (COSE public key + signature counter for replay
+// detection) - never a secret to protect the way totpSecret is, the public
+// key can't be used to authenticate on its own without the matching private
+// key that never leaves the device's secure hardware.
+model AppLockCredential {
+  id           String    @id @default(cuid())
+  credentialId String    @unique
+  publicKey    Bytes
+  counter      Int       @default(0)
+  deviceLabel  String
+  createdAt    DateTime  @default(now())
+  lastUsedAt   DateTime?
+  // As of v2.0 the WebAuthn userHandle is this user's id rather than a
+  // hardcoded instance-wide constant, so each user registers and revokes
+  // their own authenticators independently.
+  userId       String    @default("user-owner")
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// One row per browser/device subscribed to Web Push (Settings -> "Alertes"),
+// a 3rd alert channel alongside ntfy/email - see CLAUDE.md's "Alerts &
+// webhooks". endpoint/p256dh/auth are exactly what the browser's own
+// PushSubscription.toJSON() returns from pushManager.subscribe() - not a
+// secret to protect (an attacker needs the matching VAPID private key,
+// stored once on UserSettings, to actually push through it), but unique
+// per browser+device the same way AppLockCredential is, so a phone and a
+// laptop each get their own independently-revocable row.
+model PushSubscription {
+  id          String    @id @default(cuid())
+  // Still globally unique: a browser endpoint is one physical destination,
+  // so it can only belong to one user at a time. The subscribe action
+  // re-points an existing row to the current user rather than failing,
+  // which is the correct behavior for a shared browser.
+  endpoint    String    @unique
+  p256dh      String
+  auth        String
+  deviceLabel String?
+  createdAt   DateTime  @default(now())
+  lastUsedAt  DateTime?
+  userId      String    @default("user-owner")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// A bank account the user asked the sync never to import again (v2.22).
+/// Keyed by the bank's own account id - the trailing segment of `woob:` and
+/// `lcl:` sync ids, the same match sync/db.py's upsert_account falls back on.
+model IgnoredSyncAccount {
+  institution   Institution @relation(fields: [institutionId], references: [id], onDelete: Cascade)
+  institutionId String
+  nativeId      String
+  name          String
+  createdAt     DateTime    @default(now())
+
+  @@id([institutionId, nativeId])
+}
+
+// ── Companies (dev-docs/companies.md) ──────────────────────────────────────
+//
+// A company is never a User: no login, no session, no key, no invitation can
+// target it. It is a cap table plus a set of accounts its manager owns.
+
+enum CompanyKind {
+  SCI
+  HOLDING
+  OTHER
+}
+
+enum CompanyTaxRegime {
+  IR
+  IS
+}
+
+// Why a cap table changed (step 5) - shown in its history, nothing computed from it.
+enum CapTableChangeKind {
+  CREATION
+  CESSION
+  DONATION
+  CAPITAL_CHANGE
+  CORRECTION
+}
+
+model Company {
+  id            String             @id @default(cuid())
+  name          String
+  kind          CompanyKind        @default(SCI)
+  taxRegime     CompanyTaxRegime   @default(IR)
+  // From the statutes. The holdings' parts always add up to it exactly.
+  totalParts    Int
+  // Illiquidity discount on the associates' parts, 0 to <1 (step 3). Applies
+  // to the value of the parts only, never to a current account.
+  discountPct   Float?
+  // The one user who maintains it. Restrict, not Cascade: deleting that user
+  // must not take the company's accounts with them - the deletion is refused
+  // until management is handed over or the company deleted.
+  managerUserId String
+  manager       User               @relation(fields: [managerUserId], references: [id], onDelete: Restrict)
+  associates    CompanyAssociate[]
+  holdings      CompanyHolding[]
+  versions      CompanyCapTableVersion[]
+  accounts      Account[]
+  institutions  Institution[]
+  createdAt     DateTime           @default(now())
+
+  @@index([managerUserId])
+}
+
+// A person in the cap table: a bare name (a spouse who never logs in), or
+// linked to a user of this instance. A link is an invitation, like a
+// co-ownership: until the user accepts it (linkAcceptedAt) they neither see
+// the company nor get its share in their net worth.
+model CompanyAssociate {
+  id             String           @id @default(cuid())
+  companyId      String
+  company        Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  // SetNull when that user is deleted: the name stays, the cap table still
+  // adds up.
+  userId         String?
+  user           User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  name           String
+  linkAcceptedAt DateTime?
+  // Compte courant d'associé (step 2): what this associate lent the company
+  // and it owes them back - a liability of the company (out of its net asset
+  // value) and a receivable of the associate (in their net worth). >= 0.
+  currentAccountCents BigInt @default(0)
+  // Needed as an usufructuary (step 3): the usufruct's value follows their age
+  // (art. 669 I CGI), at every date of a history.
+  birthDate      DateTime?
+  holdings       CompanyHolding[]
+  usufructs      CompanyHolding[] @relation("usufructuary")
+  bareOwnerships CompanyHolding[] @relation("bareOwner")
+  createdAt      DateTime         @default(now())
+
+  @@unique([companyId, userId])
+  @@index([userId])
+}
+
+// A block of parts: owned outright by one associate (fullOwnerId), or split
+// (démembrement) between an usufructuary and a bare owner - two different
+// associates. Never a mix: the migration adds a CHECK constraint for it.
+model CompanyHolding {
+  id             String            @id @default(cuid())
+  companyId      String
+  company        Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  // The dated cap table it belongs to (step 5).
+  versionId      String
+  version        CompanyCapTableVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  parts          Int
+  fullOwnerId    String?
+  fullOwner      CompanyAssociate? @relation(fields: [fullOwnerId], references: [id], onDelete: Cascade)
+  usufructuaryId String?
+  usufructuary   CompanyAssociate? @relation("usufructuary", fields: [usufructuaryId], references: [id], onDelete: Cascade)
+  bareOwnerId    String?
+  bareOwner      CompanyAssociate? @relation("bareOwner", fields: [bareOwnerId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([versionId])
+}
+
+// The cap table as it stood from one date (step 5): a cession, a donation or
+// a change of capital is a new version, so a past day is valued with the
+// parts held that day. The version in force on a day is the latest one that
+// started on or before it; the earliest one also stands for any day before it.
+model CompanyCapTableVersion {
+  id            String             @id @default(cuid())
+  companyId     String
+  company       Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  effectiveFrom DateTime
+  totalParts    Int
+  kind          CapTableChangeKind @default(CORRECTION)
+  holdings      CompanyHolding[]
+  createdAt     DateTime           @default(now())
+
+  @@unique([companyId, effectiveFrom])
+}

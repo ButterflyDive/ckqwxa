@@ -1,0 +1,184 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# pnpm blocks a dependency's install/postinstall scripts by default unless
+# explicitly allowed here - a real security improvement over npm's "run
+# everything" default, but it means legitimate native-binary builds need an
+# explicit yes. All 6 below are well-known, expected parts of this stack
+# (Next.js's SWC compiler, Prisma's engine binaries, esbuild, file-watching)
+# with no native-build alternative - blocking any of them would break the
+# toolchain, not add safety.
+allowBuilds:
+  '@parcel/watcher': true
+  '@prisma/engines': true
+  '@swc/core': true
+  esbuild: true
+  prisma: true
+  unrs-resolver: true
+minimumReleaseAgeExclude:
+  - minimatch@11.0.4
+# pnpm 11 moved settings that used to live under package.json's "pnpm" key
+# (npm's "overrides" field too) here - see https://pnpm.io/settings.
+# Not an actual multi-package workspace; this file just holds config.
+overrides:
+  uuid: ">=11.1.1"
+  postcss: ">=8.5.23"
+  # GHSA-2v37-7h3g-55p8 - a custom nanoid generator can loop indefinitely
+  # when called with size 0. Pulled in transitively as postcss's own
+  # dependency (next>postcss>nanoid, and again via next-auth/next-intl's
+  # own next re-exports) - postcss is a real, shipped part of Next's build
+  # pipeline, not one of the never-invoked-subcommand exemptions below.
+  nanoid: ">=3.3.17"
+  sharp: ">=0.35.5"
+  # GHSA-68fv-2mgg-jv7q - event-loop denial of service through indexed
+  # source-map section offsets. Pulled in by postcss (including the copy
+  # next ships, so a runtime dependency, not lint-only) and build tooling.
+  # 1.2.2 is the patch on the same 1.x line - confirmed published on npm
+  # before writing this, unlike braces below.
+  source-map-js: ">=1.2.2"
+  # Floor raised to the 5.x patch (2026-10): GHSA-r3ph-w7gj-g6xm, maxTotalMergeKeys
+  # not limiting CPU for empty merge sources. Resolves to 5.x already (eslint's
+  # @eslint/eslintrc is the only consumer, lint time only), so no major change.
+  js-yaml: ">=5.4.1"
+  find-my-way: ">=9.7.0"
+  valibot: ">=1.4.2"
+  # GHSA-ggr8-5vv4-36mx - stack exhaustion merging a crafted recursive
+  # (self-referential) object graph. Unlike find-my-way/valibot above, this
+  # one IS on a live code path: @prisma/config uses deepmerge-ts (exact-
+  # pinned at 7.1.5 in its own package.json) to merge this project's own
+  # prisma.config.ts against c12's defaults, on every `prisma generate`/
+  # `prisma migrate deploy` - including the Dockerfile CMD that runs on
+  # every container start. But the input to that merge is never
+  # attacker-controlled: it's this repo's own checked-in config file plus
+  # Prisma's internal defaults, never JSON parsed from a request body (and
+  # JSON itself can't express the circular self-reference the PoC needs -
+  # only a literal `obj.self = obj` in JS can). Overridden rather than left
+  # as a documented-only exemption because v8's breaking changes (deep Map-
+  # value merging, some renamed type exports) don't touch the plain
+  # `deepmerge(a, b)` function signature @prisma/config actually calls -
+  # confirmed empirically: `prisma generate` and `prisma migrate deploy`
+  # both still succeed against this override, see the commit this landed in.
+  deepmerge-ts: ">=8.0.0"
+  # GHSA-7589-6fvf-x4pw - ReDoS in Schema.TemplateLiteral's compiled regex.
+  # Exact-pinned at 3.20.0 by @prisma/config (still so in Prisma's latest),
+  # which loads prisma.config.ts on every `prisma generate`/`migrate deploy`,
+  # including the Dockerfile CMD. Its input is this repo's own config, never a
+  # request, but it is a --prod dependency, so it is in the high audit gate.
+  # Bounded to 3.x: effect 4 is a rewrite @prisma/config was not built for.
+  effect: ">=3.22.1 <4.0.0"
+  # GHSA-7p8r-x3mc-p8w7 - host confusion via backslash authority introducer.
+  # Same "reachable only through @prisma/dev's never-invoked embedded-Postgres
+  # subcommand" story as find-my-way/valibot above: pulled in via
+  # prisma>@prisma/dev>@prisma/streams-local>ajv>fast-uri, a chain that only
+  # matters if `prisma dev` is ever run, which this project never does - but
+  # prisma is a non-dev `dependencies` entry (Dockerfile's CMD runs `prisma
+  # migrate deploy`), so it's still installed by the `--prod` install and
+  # still in scope for CI's `pnpm audit --prod --audit-level=high` gate.
+  # Floor raised from >=3.1.5 (2026-09): four more HIGH advisories landed at
+  # once - GHSA-jqff-g426-hqxp and three siblings covering host confusion via
+  # percent-encoded scheme normalisation and skipped IDN canonicalisation, plus
+  # SSRF via malformed IPv6 and repeated hostname percent-decoding. The old
+  # floor was satisfied by 4.1.2, which every one of them still hits. Same
+  # never-invoked chain as described above; bumped rather than exempted
+  # because it costs nothing and the exemption reasoning only ever covered
+  # reachability, not the advisories themselves.
+  # Raised again (2026-10) to 4.1.5 for four more advisories: authority
+  # injection via an unvalidated port (GHSA-qw65-cvwx-89v3), host confusion via
+  # an unclosed bracket (GHSA-58mr-gqgx-xq4g), inconsistent host case
+  # normalisation (GHSA-hrr3-gc8f-f4qj) and mailto header injection
+  # (GHSA-jvvf-x445-j334). Same never-invoked chain as above.
+  # Raised again (2026-10) to 4.2.3: scheme spoofing via a percent-encoded
+  # scheme, host confusion via unchecked WHATWG host canonicalisation, and two
+  # low ones (path equivalence in relative references, scheme injection via an
+  # unescaped first segment). Same never-invoked chain as above.
+  fast-uri: ">=4.2.3"
+  # GHSA-3f6p-5ww8-9rcr - a malicious/compromised MySQL server can downgrade
+  # the auth plugin to mysql_clear_password and read the connecting client's
+  # plaintext credentials. Pulled in transitively via prisma>mysql2 and
+  # @prisma/client>prisma>mysql2 - Prisma bundles driver support for every
+  # database it supports, but this project only ever connects to PostgreSQL
+  # (prisma/schema.prisma's datasource is `provider = "postgresql"`, and
+  # lib/db/prisma.ts constructs its client via @prisma/adapter-pg, never
+  # mysql2 or any Prisma-internal MySQL driver path). Same "installed as a
+  # non-dev `dependencies` entry, never actually invoked" shape as
+  # find-my-way/valibot/fast-uri above - this project has no MySQL
+  # datasource for the driver to ever connect through.
+  mysql2: ">=3.22.0"
+  # NOT overridden, deliberately: GHSA-vfj7-8cjw-p6xm (braces, stack
+  # exhaustion on deeply nested patterns) names 3.0.4 as the patched version,
+  # but 3.0.4 has never been published - 3.0.3 is the latest release, so an
+  # override ">=3.0.4" makes every install fail with ERR_PNPM_NO_MATCHING_VERSION
+  # (tried 2026-10). Accepted meanwhile: lint time only
+  # (eslint-config-next>@next/eslint-plugin-next>fast-glob>micromatch>braces),
+  # never shipped, outside CI's --prod audit gate. Add the override the day
+  # 3.0.4 actually exists on npm.
+  eslint-plugin-react-hooks: "7.0.1"
+  # GHSA (2026-10) - zod exhausts memory validating an oversized constrained
+  # collection. Only reachable at lint time
+  # (eslint-config-next>eslint-plugin-react-hooks>zod, which validates its own
+  # rule options, never user input) and outside CI's --prod audit gate, but a
+  # minor bump within 4.x that costs nothing. Bounded to the 4.x line so the
+  # override can never float the plugin onto a zod major it was not built for.
+  zod: ">=4.6.6 <5.0.0"
+  # GHSA-ghv9-86vm-4v8m (critical) - command injection on Windows when
+  # spawning batch files, fixed in 7.1.0. Pulled in by eslint (lint time) and
+  # by prisma>@prisma/dev>foreground-child: same never-invoked `prisma dev`
+  # chain as find-my-way/valibot/fast-uri above, but prisma is a --prod
+  # dependency, so it sits inside CI's `pnpm audit --prod --audit-level=high`
+  # gate. The app and the Docker image only ever run on Linux, where the
+  # vulnerable code path does not exist. Bounded to 7.x: 7.1 keeps the same
+  # API, a future 8.x would need its own check.
+  cross-spawn: ">=7.1.0 <8.0.0"
+  # GHSA-37g9-w4hg-h9qr - memory exhaustion via unbounded automatic pong
+  # replies. Test time only (vitest>happy-dom>ws), outside the --prod gate,
+  # overridden anyway since it is a free minor bump. Bounded to 8.x.
+  ws: ">=8.23.0 <9.0.0"
+  # pnpm's override selector only supports one level of "parent>dep" -
+  # 3-segment chains like npm's nested "eslint > minimatch > brace-expansion"
+  # override aren't valid syntax here. Scoping by minimatch's OWN version
+  # instead of by which package imported it achieves the same goal more
+  # directly: minimatch@10.x (pulled in by @typescript-eslint/typescript-estree)
+  # can safely take brace-expansion 5.x, while minimatch@3.x (eslint's own
+  # vendored copy, old API) needs to stay on the 1.x line - see the npm
+  # override history this replaced for the full GHSA-mh99-v99m-4gvg context.
+  # Bounded to each package's own major line, not open-ended - an unbounded
+  # ">=1.1.16" is numerically satisfied by 5.0.9 too, so the two ranges
+  # overlapped and pnpm resolved both scopes to the same (wrong, for
+  # minimatch@3.1.5's old API) version instead of respecting the parent scope.
+  #
+  # IMPORTANT correction (2026-07): GHSA-mh99-v99m-4gvg was later updated with
+  # an unrelated new DoS class (CVE-2026-14257, unbounded expand() output
+  # size) that's patched ONLY on the 5.x line (5.0.8+) - there is no patched
+  # 1.x release and there will never be one (1.1.18, already the max we
+  # allow here, is the last 1.x version npm ever published). So the
+  # minimatch@3.1.5 line below does NOT actually carry a fix for that CVE -
+  # it only avoids the unrelated "expand is not a function" API-incompatibility
+  # crash described above.
+  #
+  # Second correction (2026-10): "never be one" was wrong. 1.x kept getting
+  # releases (1.1.19 to 1.1.21), and GHSA-q2hr-2g5m-vwhr - quadratic expansion
+  # of the `{a},b}` rewrite - is patched on BOTH lines, in 1.1.21 and 5.0.12.
+  # Floors raised on each, still bounded to their own major. A claim like
+  # "the last version ever published" goes stale the day it is written;
+  # check npm rather than this comment. Accepted as-is: this path only ever runs at lint
+  # time (pnpm run lint / CI), never in the shipped app, and pnpm's
+  # --prod --audit-level=high CI gate (see CLAUDE.md's "pnpm overrides")
+  # already excludes it. The real fix is eslint 9 -> 10, which drops
+  # minimatch 3.x entirely in favor of 10.x everywhere - that's a major
+  # version bump so dependabot.yml will surface it as its own PR rather than
+  # silently grouping it with patch/minor bumps.
+  # GHSA-g3hv-75wg-m249 is fixed only in minimatch 11; typescript-estree uses
+  # the named `minimatch` export, which 11 keeps. The 3.x line (eslint 9 and
+  # eslint-config-next's plugins call it as a function) has no fix.
+  # Raised (2026-12) to the 11.x patch for GHSA-cf2h-pxjq-68xw (high, quadratic
+  # compile time for long wildcard patterns, fixed in 11.0.7) and
+  # GHSA-c859-jr93-m5j4 (medium, minimatch.escape() output not matching the
+  # literal input, fixed in 11.0.8). The selector now also covers 11.0.1-11.0.7
+  # so eslint-plugin-sonarjs's own 11.x copy moves too, not only the 10.x line
+  # typescript-estree requested. Lint time only, still bounded to 11.x.
+  "minimatch@>=10.0.0 <11.0.8": ">=11.0.8 <12.0.0"
+  "minimatch@3.1.5>brace-expansion": ">=1.1.21 <2.0.0"
+  # GHSA-rfgr-cjwv-66j6 (medium) - ReDoS in range parsing. 6.x comes through
+  # @babel/core (styled-jsx under next, so shipped) and the eslint plugins,
+  # 7.x through the build tooling. Each line kept on its own major, raised to
+  # its patch (6.3.2, 7.8.6).
+  "semver@>=6.0.0 <6.3.2": ">=6.3.2 <7.0.0"
+  "semver@>=7.0.0 <7.8.6": ">=7.8.6 <8.0.0"
